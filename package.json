@@ -1,6 +1,6 @@
 {
   "name": "decimen-codec",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "QR decode engine for Decimen: QR-only, reader-only zxing-cpp build with a tracked decode path, compiled to WASM.",
   "scripts": {
     "test": "node bench/bench.mjs"

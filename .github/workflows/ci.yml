@@ -59,3 +59,21 @@ jobs:
             });
           '
           head -c 200 dist/decimen_codec.js | grep -q "decimen-codec v"
+
+  native:
+    # The wasm workflow never compiles the #ifndef __EMSCRIPTEN__ half of the
+    # wrapper (the C ABI for iOS/Android), so without this job it could break
+    # and no one would know until a native consumer hit it. A host-arch build
+    # is enough: the wrapper has no per-platform code, only the
+    # emscripten/native split this job exists to exercise.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Ninja
+        run: command -v ninja >/dev/null || sudo apt-get install -y ninja-build
+      - name: Configure without emscripten
+        run: cmake -S . -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build the native library
+        run: cmake --build build-native

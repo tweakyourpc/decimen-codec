@@ -40,8 +40,13 @@
 #include <algorithm>
 #include <cmath>
 
+// The JS binding layer only. A native build (iOS/Android) compiles this same
+// file with no emscripten in sight and exposes the C ABI at the bottom.
+#ifdef __EMSCRIPTEN__
 #include <emscripten/bind.h>
 #include <emscripten/val.h>
+#endif
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -62,11 +67,16 @@ using namespace ZXing;
 static std::string codecVersion() { return DECIMEN_CODEC_VERSION; }
 static std::string codecBuild() { return DECIMEN_CODEC_BUILD; }
 
-struct DecimenResult
+/**
+ * A decode result in portable form. No JS types here, which is the whole
+ * reason the engine is reusable natively: the native entry points return this
+ * directly, and the embind layer converts it to a JS object.
+ */
+struct DecimenSymbol
 {
 	bool valid{};
 	std::string error{};
-	emscripten::val bytes;
+	std::vector<uint8_t> bytes{};
 	Position position{};
 	/** Symbol dimension in modules (17 + 4·version). The receiver feeds this
 	 *  back into readTracked; 0 when unknown (errors, non-QR). */
@@ -90,6 +100,7 @@ static std::vector<uint8_t> toLum(const ImageView& iv)
 	return lum;
 }
 
+#ifdef __EMSCRIPTEN__
 static emscripten::val toUint8Array(const std::vector<uint8_t>& bytes)
 {
 	thread_local const emscripten::val Uint8Array = emscripten::val::global("Uint8Array");
@@ -97,12 +108,13 @@ static emscripten::val toUint8Array(const std::vector<uint8_t>& bytes)
 	// over a local ByteArray is safe.
 	return Uint8Array.new_(emscripten::typed_memory_view(bytes.size(), bytes.data()));
 }
+#endif
 
-std::vector<DecimenResult> readFull(int bufferPtr, int width, int height, bool tryHarder, int maxSymbols,
+std::vector<DecimenSymbol> readFullPtr(const uint8_t* rgba, int width, int height, bool tryHarder, int maxSymbols,
 									bool returnErrors)
 {
 	try {
-		ImageView iv(reinterpret_cast<uint8_t*>(bufferPtr), width, height, ImageFormat::RGBA);
+		ImageView iv(rgba, width, height, ImageFormat::RGBA);
 		auto opts = ReaderOptions()
 						.formats(BarcodeFormat::QRCode)
 						.tryHarder(tryHarder)
@@ -114,13 +126,13 @@ std::vector<DecimenResult> readFull(int bufferPtr, int width, int height, bool t
 
 		auto barcodes = ReadBarcodes(iv, opts);
 
-		std::vector<DecimenResult> results;
+		std::vector<DecimenSymbol> results;
 		results.reserve(barcodes.size());
 		for (auto&& barcode : barcodes) {
 			// symbol() is the sampled module matrix — its width IS the QR
 			// dimension. (Barcode::version() would give the same number via
 			// extra(), but that call links ~290 KB of metadata machinery.)
-			results.push_back({barcode.isValid(), ToString(barcode.error()), toUint8Array(barcode.bytes()),
+			results.push_back({barcode.isValid(), ToString(barcode.error()), barcode.bytes(),
 							   barcode.position(), barcode.symbol().width()});
 		}
 		return results;
@@ -249,12 +261,10 @@ static int finderScorePoints(const uint8_t* rgba, int width, int height, const T
 	return score;
 }
 
-DecimenResult readTracked(int bufferPtr, int width, int height, int dim, double x0, double y0, double x1, double y1,
+DecimenSymbol readTrackedPtr(const uint8_t* rgba, int width, int height, int dim, double x0, double y0, double x1, double y1,
 						  double x2, double y2, double x3, double y3)
 {
 	try {
-		const uint8_t* rgba = reinterpret_cast<const uint8_t*>(bufferPtr);
-
 		PerspectiveTransform mod2Pix(
 			QuadrilateralF{PointF{0, 0}, PointF{double(dim), 0}, PointF{double(dim), double(dim)},
 						   PointF{0, double(dim)}},
@@ -306,12 +316,12 @@ DecimenResult readTracked(int bufferPtr, int width, int height, int dim, double 
 					// so the returned quad feeds the next tracked call.
 					auto proj = [&](PointI p) { return PointI(mod2Pix(PointF(p)) + pBest + PointF(0.5, 0.5)); };
 					Position pos{proj({0, 0}), proj({dim, 0}), proj({dim, dim}), proj({0, dim})};
-					return {true, "", toUint8Array(decoded.content().bytes), pos, dim};
+					return {true, "", decoded.content().bytes, pos, dim};
 				}
 			}
 		}
 
-		ImageView iv(reinterpret_cast<uint8_t*>(bufferPtr), width, height, ImageFormat::RGBA);
+		ImageView iv(rgba, width, height, ImageFormat::RGBA);
 		auto lum = toLum(iv);
 		ImageView lumView(lum.data(), width, height, ImageFormat::Lum);
 		HybridBinarizer binarized(lumView);
@@ -378,7 +388,7 @@ DecimenResult readTracked(int bufferPtr, int width, int height, int dim, double 
 					plainLossStreak = 0;
 					if (pointsAttempted)
 						pointLossStreak++;
-					return {true, "", toUint8Array(decoded.content().bytes), detected.position(), dim};
+					return {true, "", decoded.content().bytes, detected.position(), dim};
 				}
 			}
 		}
@@ -414,7 +424,7 @@ DecimenResult readTracked(int bufferPtr, int width, int height, int dim, double 
 					plainLossStreak++;
 				if (pointsAttempted)
 					pointLossStreak++;
-				return {true, "", toUint8Array(decoded.content().bytes), detected.position(), dim};
+				return {true, "", decoded.content().bytes, detected.position(), dim};
 			}
 		}
 		return {false, "tracked sample failed", {}, {}};
@@ -423,6 +433,50 @@ DecimenResult readTracked(int bufferPtr, int width, int height, int dim, double 
 	} catch (...) {
 		return {false, "unknown error", {}, {}};
 	}
+}
+
+// ---------------------------------------------------------------------------
+// JS binding layer. Everything from here to the #endif is emscripten-only; a
+// native build skips it and picks up the C ABI at the bottom of the file.
+#ifdef __EMSCRIPTEN__
+
+/** The JS-facing shape of DecimenSymbol, with `bytes` as a Uint8Array. Field
+ *  names and types are load-bearing — the app's decode worker reads them. */
+struct DecimenResult
+{
+	bool valid{};
+	std::string error{};
+	emscripten::val bytes;
+	Position position{};
+	int modules{};
+};
+
+static DecimenResult toJs(const DecimenSymbol& s)
+{
+	return {s.valid, s.error, toUint8Array(s.bytes), s.position, s.modules};
+}
+
+/** The JS entry points, unchanged: a wasm32 heap offset in, Uint8Array out.
+ *  They delegate to the pointer-taking core so the native pointer-width fix
+ *  could not disturb the shipping web build — same names, same arguments,
+ *  same results. */
+std::vector<DecimenResult> readFull(int bufferPtr, int width, int height, bool tryHarder, int maxSymbols,
+											  bool returnErrors)
+{
+	auto symbols = readFullPtr(reinterpret_cast<const uint8_t*>(bufferPtr), width, height, tryHarder, maxSymbols,
+									   returnErrors);
+	std::vector<DecimenResult> out;
+	out.reserve(symbols.size());
+	for (const auto& symbol : symbols)
+		out.push_back(toJs(symbol));
+	return out;
+}
+
+DecimenResult readTracked(int bufferPtr, int width, int height, int dim, double x0, double y0, double x1, double y1,
+						  double x2, double y2, double x3, double y3)
+{
+	return toJs(readTrackedPtr(reinterpret_cast<const uint8_t*>(bufferPtr), width, height, dim, x0, y0, x1, y1, x2, y2,
+									   x3, y3));
 }
 
 /** Debug: the raw sampled module grid for a quad, row-major 0/1 — lets a
@@ -513,3 +567,99 @@ EMSCRIPTEN_BINDINGS(DecimenCodec)
 	function("projectPoint", &projectPoint);
 	function("binarizedRow", &binarizedRow);
 };
+
+#endif // __EMSCRIPTEN__
+
+// ---------------------------------------------------------------------------
+// C ABI for native consumers (iOS, Android). Contract and error codes live in
+// decimen_codec.h; this is the thin marshalling layer over the same core the
+// web build uses, so there is exactly one implementation of the decode paths.
+#ifndef __EMSCRIPTEN__
+
+#include "decimen_codec.h"
+
+namespace {
+
+/** Position is integer pixel corners; the C ABI reports doubles so a caller
+ *  can feed a refined quad straight back in without a lossy round trip. */
+void fillQuad(const Position& p, double out[8])
+{
+	for (int i = 0; i < 4; i++) {
+		out[i * 2] = p[i].x;
+		out[i * 2 + 1] = p[i].y;
+	}
+}
+
+void describe(const DecimenSymbol& s, decimen_symbol& out, uint32_t bytesOffset)
+{
+	out = decimen_symbol{};
+	out.valid = s.valid ? 1 : 0;
+	out.modules = s.modules;
+	fillQuad(s.position, out.quad);
+	out.bytes_offset = bytesOffset;
+	out.bytes_len = 0;
+}
+
+} // namespace
+
+extern "C" {
+
+const char* decimen_version(void) { return DECIMEN_CODEC_VERSION; }
+const char* decimen_build(void) { return DECIMEN_CODEC_BUILD; }
+
+int decimen_read_full(const uint8_t* rgba, int32_t width, int32_t height, int32_t tryHarder, int32_t maxSymbols,
+					  int32_t returnErrors, decimen_symbol* outSymbols, uint32_t symbolsCap, uint8_t* outBytes,
+					  uint32_t bytesCap, uint32_t* outCount)
+{
+	if (!rgba || !outSymbols || !outCount || width <= 0 || height <= 0 || symbolsCap == 0)
+		return DECIMEN_ERR_ARGS;
+	*outCount = 0;
+
+	const auto symbols = readFullPtr(rgba, width, height, tryHarder != 0, maxSymbols, returnErrors != 0);
+	uint32_t offset = 0;
+	uint32_t written = 0;
+	for (const auto& symbol : symbols) {
+		if (written >= symbolsCap)
+			break;
+		decimen_symbol& dst = outSymbols[written];
+		describe(symbol, dst, offset);
+		if (!symbol.bytes.empty()) {
+			// Checked before the copy, and the count reported so far stays
+			// valid — a short buffer must not leave the caller guessing.
+			if (!outBytes || symbol.bytes.size() > bytesCap - offset) {
+				*outCount = written;
+				return DECIMEN_ERR_CAPACITY;
+			}
+			std::memcpy(outBytes + offset, symbol.bytes.data(), symbol.bytes.size());
+			dst.bytes_len = static_cast<uint32_t>(symbol.bytes.size());
+			offset += dst.bytes_len;
+		}
+		written++;
+	}
+	*outCount = written;
+	return written == 0 ? DECIMEN_ERR_NO_SYMBOL : DECIMEN_OK;
+}
+
+int decimen_read_tracked(const uint8_t* rgba, int32_t width, int32_t height, int32_t dim, const double quadIn[8],
+						 decimen_symbol* outSymbol, uint8_t* outBytes, uint32_t bytesCap)
+{
+	if (!rgba || !outSymbol || !quadIn || width <= 0 || height <= 0 || dim <= 0)
+		return DECIMEN_ERR_ARGS;
+
+	const auto symbol = readTrackedPtr(rgba, width, height, dim, quadIn[0], quadIn[1], quadIn[2], quadIn[3], quadIn[4],
+											   quadIn[5], quadIn[6], quadIn[7]);
+	describe(symbol, *outSymbol, 0);
+	// The quad is reported either way: a detected-but-undecoded symbol is still
+	// where the next crop should aim.
+	if (!symbol.valid)
+		return DECIMEN_ERR_DECODE;
+	if (!outBytes || symbol.bytes.size() > bytesCap)
+		return DECIMEN_ERR_CAPACITY;
+	std::memcpy(outBytes, symbol.bytes.data(), symbol.bytes.size());
+	outSymbol->bytes_len = static_cast<uint32_t>(symbol.bytes.size());
+	return DECIMEN_OK;
+}
+
+} // extern "C"
+
+#endif // !__EMSCRIPTEN__
