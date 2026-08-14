@@ -143,6 +143,35 @@ std::vector<DecimenSymbol> readFullPtr(const uint8_t* rgba, int width, int heigh
 	}
 }
 
+/** Decode an already sampled QR module matrix. This is intentionally below
+ * detection and sampling: layered optical modes classify module colors in the
+ * app, then hand each recovered binary plane here for the same format parsing,
+ * Reed-Solomon correction, and payload decode as every other path. */
+DecimenSymbol readMatrixPtr(const uint8_t* modules, int dim)
+{
+	if (!modules || dim < 21 || dim > 177 || (dim - 17) % 4 != 0)
+		return {false, "invalid QR matrix dimension", {}, {}, dim};
+	try {
+		BitMatrix sampled(dim, dim);
+		for (int y = 0; y < dim; y++)
+			for (int x = 0; x < dim; x++) {
+				const auto value = modules[size_t(y) * dim + x];
+				if (value > 1)
+					return {false, "matrix values must be 0 or 1", {}, {}, dim};
+				if (value)
+					sampled.set(x, y);
+			}
+		auto decoded = QRCode::Decode(sampled);
+		if (!decoded.isValid())
+			return {false, ToString(decoded.error()), {}, {}, dim};
+		return {true, "", decoded.content().bytes, {}, dim};
+	} catch (const std::exception& e) {
+		return {false, e.what(), {}, {}, dim};
+	} catch (...) {
+		return {false, "unknown error", {}, {}, dim};
+	}
+}
+
 /** How well the three finder patterns match at a candidate offset: sampled
  *  through the transform, compared against the ideal 7×7 template. Max 147.
  *  This is the cheap anchor — 147 point samples per candidate versus a full
@@ -479,6 +508,11 @@ DecimenResult readTracked(int bufferPtr, int width, int height, int dim, double 
 									   x3, y3));
 }
 
+DecimenResult readMatrix(int bufferPtr, int dim)
+{
+	return toJs(readMatrixPtr(reinterpret_cast<const uint8_t*>(bufferPtr), dim));
+}
+
 /** Debug: the raw sampled module grid for a quad, row-major 0/1 — lets a
  *  test diff the sample against ground truth to localize errors. */
 emscripten::val trackedMatrix(int bufferPtr, int width, int height, int dim, double x0, double y0, double x1,
@@ -563,6 +597,7 @@ EMSCRIPTEN_BINDINGS(DecimenCodec)
 	function("build", &codecBuild);
 	function("readFull", &readFull);
 	function("readTracked", &readTracked);
+	function("readMatrix", &readMatrix);
 	function("trackedMatrix", &trackedMatrix);
 	function("projectPoint", &projectPoint);
 	function("binarizedRow", &binarizedRow);
@@ -651,6 +686,22 @@ int decimen_read_tracked(const uint8_t* rgba, int32_t width, int32_t height, int
 	describe(symbol, *outSymbol, 0);
 	// The quad is reported either way: a detected-but-undecoded symbol is still
 	// where the next crop should aim.
+	if (!symbol.valid)
+		return DECIMEN_ERR_DECODE;
+	if (!outBytes || symbol.bytes.size() > bytesCap)
+		return DECIMEN_ERR_CAPACITY;
+	std::memcpy(outBytes, symbol.bytes.data(), symbol.bytes.size());
+	outSymbol->bytes_len = static_cast<uint32_t>(symbol.bytes.size());
+	return DECIMEN_OK;
+}
+
+int decimen_read_matrix(const uint8_t* modules, int32_t dim, decimen_symbol* outSymbol, uint8_t* outBytes,
+						uint32_t bytesCap)
+{
+	if (!modules || !outSymbol || dim <= 0)
+		return DECIMEN_ERR_ARGS;
+	const auto symbol = readMatrixPtr(modules, dim);
+	describe(symbol, *outSymbol, 0);
 	if (!symbol.valid)
 		return DECIMEN_ERR_DECODE;
 	if (!outBytes || symbol.bytes.size() > bytesCap)

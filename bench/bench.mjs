@@ -111,6 +111,15 @@ function heapImage(rgba) {
   return ptr;
 }
 
+function readMatrix(qr) {
+  const modules = Uint8Array.from(qr.modules.data, (value) => (value ? 1 : 0));
+  const ptr = zx._malloc(modules.length);
+  zx.HEAPU8.set(modules, ptr);
+  const result = zx.readMatrix(ptr, qr.modules.size);
+  zx._free(ptr);
+  return result;
+}
+
 function vecToArray(vec) {
   const out = [];
   for (let i = 0; i < vec.size(); i++) out.push(vec.get(i));
@@ -123,6 +132,30 @@ function bench(fn, iterations) {
   const start = performance.now();
   for (let i = 0; i < iterations; i++) fn();
   return (performance.now() - start) / iterations;
+}
+
+// A sampled matrix must decode to exactly the same payload as stock image
+// acquisition. This is the production contract for layered optical modes.
+{
+  const qr = makeCode(1465, 77, undefined);
+  const matrix = readMatrix(qr);
+  const expected = new Uint8Array(1465);
+  for (let j = 0; j < expected.length; j++) expected[j] = (77 * 37 + j * 131) & 0xff;
+  expected[0] = 77;
+  if (!matrix.valid || !Buffer.from(matrix.bytes).equals(Buffer.from(expected))) {
+    throw new Error(`readMatrix parity failed: ${matrix.error || "payload mismatch"}`);
+  }
+  console.log(`readMatrix V${qr.version} parity ✓`);
+
+  const invalid = Uint8Array.from(qr.modules.data, (value) => (value ? 1 : 0));
+  invalid[0] = 2;
+  const ptr = zx._malloc(invalid.length);
+  zx.HEAPU8.set(invalid, ptr);
+  const rejected = zx.readMatrix(ptr, qr.modules.size);
+  zx._free(ptr);
+  if (rejected.valid || !rejected.error.includes("0 or 1")) {
+    throw new Error("readMatrix accepted a non-binary matrix");
+  }
 }
 
 for (const [label, payloadBytes, version] of [

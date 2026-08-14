@@ -93,6 +93,16 @@ int decimen_read_tracked(const uint8_t *rgba, int32_t width, int32_t height, int
                          decimen_symbol *out_symbol,
                          uint8_t *out_bytes, uint32_t bytes_cap);
 
+/**
+ * Decode an already sampled QR module matrix (row-major bytes, exactly 0 or
+ * 1). This skips image detection and sampling but retains QR format parsing,
+ * Reed-Solomon correction, and payload decode. It is the native counterpart
+ * of the wasm `readMatrix` export used by layered optical modes.
+ */
+int decimen_read_matrix(const uint8_t *modules, int32_t dim,
+                        decimen_symbol *out_symbol,
+                        uint8_t *out_bytes, uint32_t bytes_cap);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

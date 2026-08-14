@@ -1,0 +1,5 @@
+cmake -S . -B build-native -DCMAKE_BUILD_TYPE=Release
+cmake --build build-native -j2
+./build.sh
+npm test
+git diff --check

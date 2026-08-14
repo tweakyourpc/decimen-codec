@@ -38,6 +38,9 @@ tracked is purely opportunistic — it can be slower under motion, never wrong.
 - `readTracked(ptr, width, height, dim, x0,y0, x1,y1, x2,y2, x3,y3)` →
   `DecimenResult` — the fast path. Quad = a previous result's `position`
   (topLeft, topRight, bottomRight, bottomLeft), `dim` = module count.
+- `readMatrix(ptr, dim)` → `DecimenResult` — decode a row-major binary QR
+  module matrix that has already been sampled. This keeps format parsing,
+  Reed-Solomon correction, and payload decoding while skipping image work.
 - `DecimenResult`: `{ valid, error, bytes: Uint8Array, position }`.
 - Debug helpers: `trackedMatrix`, `projectPoint`, `binarizedRow`.
 
@@ -72,7 +75,7 @@ paths themselves (`readFullPtr`, `readTrackedPtr`) are plain C++20 over a
 than one per platform.
 
 Native consumers use the C ABI in [`wrapper/decimen_codec.h`](wrapper/decimen_codec.h):
-`decimen_read_full`, `decimen_read_tracked`, `decimen_version`,
+`decimen_read_full`, `decimen_read_tracked`, `decimen_read_matrix`, `decimen_version`,
 `decimen_build`. Two rules keep Swift/Kotlin interop boring — the image is a
 real pointer (a wasm32 offset fits in an `int`; a 64-bit pointer does not), and
 the caller owns every buffer, so there is no allocation contract to get wrong
